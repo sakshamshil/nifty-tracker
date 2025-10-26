@@ -1,6 +1,6 @@
 """
 Nifty 50 Tactical Deployment Alert System
-Monitors Nifty 50, tracks 30-day highs, sends alerts via Telegram > SMS > Email
+Monitors Nifty 50, tracks 1-year highs, sends alerts via Telegram > SMS > Email
 """
 
 import yfinance as yf
@@ -40,7 +40,10 @@ ALERT_EMAIL = os.getenv("ALERT_EMAIL")
 # Investment Config
 INITIAL_CASH_POOL = int(os.getenv("INITIAL_CASH_POOL", "20000"))  # Default ₹20,000
 MONTHLY_SURPLUS = int(os.getenv("MONTHLY_SURPLUS", "20000"))  # Default ₹20,000
-ETF_SYMBOL = os.getenv("ETF_SYMBOL", "NIFTYBEES.NS")  # Default Nifty BeES
+
+# Tickers to monitor
+NIFTY_SYMBOL = os.getenv("NIFTY_SYMBOL", "NIFTYBEES.NS")  # Nifty BeES
+SP500_SYMBOL = os.getenv("SP500_SYMBOL", "VOOG")  # Vanguard S&P 500 Growth ETF
 
 # File paths
 STATE_FILE = "deployment_state.json"
@@ -61,7 +64,7 @@ def load_state():
         "last_monthly_addition": None,
         "deployment_history": [],
         "days_since_deployment": 0,
-        "last_30day_high": None,
+        "last_1year_high": None,
         "last_check_date": None
     }
 
@@ -94,29 +97,53 @@ def update_cash_pool(state):
 # DATA FETCHING
 # ============================================================================
 
-def get_nifty_data(days=60):
-    """Fetch Nifty BeES data from Yahoo Finance"""
+def get_ticker_data(symbol, days=365):
+    """Fetch ticker data from Yahoo Finance"""
     try:
-        ticker = yf.Ticker(ETF_SYMBOL)
+        ticker = yf.Ticker(symbol)
         data = ticker.history(period=f"{days}d")
         return data
     except Exception as e:
-        print(f"Error fetching data: {e}")
+        print(f"Error fetching data for {symbol}: {e}")
         return None
 
-def calculate_30day_high(data):
-    """Calculate rolling 30-day high"""
-    if data is None or len(data) < 30:
+def calculate_1year_high(data):
+    """Calculate 1-year high"""
+    if data is None or len(data) < 200:  # At least ~8 months of data
         return None
 
-    last_30_days = data.tail(30)
-    return last_30_days['High'].max()
+    # Use full dataset for 1-year high
+    return data['High'].max()
 
 def get_current_price(data):
     """Get most recent closing price"""
     if data is None or len(data) == 0:
         return None
     return data['Close'].iloc[-1]
+
+def get_ticker_stats(symbol, name):
+    """Get stats for a ticker"""
+    data = get_ticker_data(symbol)
+    if data is None:
+        return None
+
+    current_price = get_current_price(data)
+    one_year_high = calculate_1year_high(data)
+
+    if current_price is None or one_year_high is None:
+        return None
+
+    drop_percent = ((one_year_high - current_price) / one_year_high) * 100
+
+    return {
+        "name": name,
+        "symbol": symbol,
+        "current_price": current_price,
+        "one_year_high": one_year_high,
+        "drop_percent": drop_percent,
+        "trigger_5_percent": one_year_high * 0.95,
+        "trigger_10_percent": one_year_high * 0.90
+    }
 
 # ============================================================================
 # ALERT SYSTEM
@@ -204,16 +231,18 @@ def format_telegram_message(alert_type, details):
     }
 
     emoji = emoji_map.get(alert_type, "📊")
+    currency = "₹" if "Nifty" in details.get('ticker_name', '') else "$"
 
-    msg = f"{emoji} *NIFTY 50 DEPLOYMENT ALERT*\n\n"
+    msg = f"{emoji} *DEPLOYMENT ALERT*\n\n"
+    msg += f"*Ticker:* {details.get('ticker_name', 'N/A')} ({details.get('ticker_symbol', 'N/A')})\n"
     msg += f"*Trigger:* {alert_type.replace('_', ' ')}\n"
     msg += f"*Date:* {datetime.now().strftime('%d-%b-%Y %I:%M %p')}\n\n"
-    msg += f"📉 *Current Price:* ₹{details['current_price']:,.2f}\n"
-    msg += f"📈 *30-Day High:* ₹{details['thirty_day_high']:,.2f}\n"
+    msg += f"📉 *Current Price:* {currency}{details['current_price']:,.2f}\n"
+    msg += f"📈 *1-Year High:* {currency}{details['one_year_high']:,.2f}\n"
     msg += f"📊 *Drop:* {details['drop_percent']:.2f}%\n\n"
     msg += f"💰 *DEPLOY:* ₹{details['deploy_amount']:,}\n"
     msg += f"📦 *Units to Buy:* {details['units_to_buy']}\n"
-    msg += f"💵 *Est. Price/Unit:* ₹{details['current_price']:,.2f}\n\n"
+    msg += f"💵 *Est. Price/Unit:* {currency}{details['current_price']:,.2f}\n\n"
     msg += f"💼 *Remaining Cash:* ₹{details['remaining_cash']:,}\n"
 
     if details.get('next_trigger'):
@@ -225,72 +254,92 @@ def format_telegram_message(alert_type, details):
 
 def format_sms_message(alert_type, details):
     """Format concise SMS message"""
-    msg = f"NIFTY ALERT: {alert_type.replace('_', ' ')}\n"
+    currency = "₹" if "Nifty" in details.get('ticker_name', '') else "$"
+    msg = f"{details.get('ticker_symbol', 'ALERT')}: {alert_type.replace('_', ' ')}\n"
     msg += f"Deploy: ₹{details['deploy_amount']:,}\n"
-    msg += f"Buy {details['units_to_buy']} units @ ₹{details['current_price']:,.0f}\n"
+    msg += f"Buy {details['units_to_buy']} units @ {currency}{details['current_price']:,.0f}\n"
     msg += f"Drop: {details['drop_percent']:.1f}%"
     return msg
 
 def format_email_message(alert_type, details):
     """Format detailed email message"""
-    subject = f"🚨 Nifty 50 Alert: Deploy ₹{details['deploy_amount']:,}"
+    currency = "₹" if "Nifty" in details.get('ticker_name', '') else "$"
+    ticker_name = details.get('ticker_name', 'N/A')
+    ticker_symbol = details.get('ticker_symbol', 'N/A')
+
+    subject = f"🚨 {ticker_name} Alert: Deploy ₹{details['deploy_amount']:,}"
 
     body = f"""
-NIFTY 50 TACTICAL DEPLOYMENT ALERT
+TACTICAL DEPLOYMENT ALERT - {ticker_name}
 {'='*50}
 
+TICKER: {ticker_symbol}
 TRIGGER: {alert_type.replace('_', ' ')}
 Date/Time: {datetime.now().strftime('%d-%b-%Y %I:%M %p')}
 
 MARKET DATA:
-- Current Nifty BeES Price: ₹{details['current_price']:,.2f}
-- 30-Day High: ₹{details['thirty_day_high']:,.2f}
+- Current Price: {currency}{details['current_price']:,.2f}
+- 1-Year High: {currency}{details['one_year_high']:,.2f}
 - Price Drop: {details['drop_percent']:.2f}%
 
 DEPLOYMENT INSTRUCTIONS:
 - Amount to Deploy: ₹{details['deploy_amount']:,}
 - Units to Buy: {details['units_to_buy']} units
-- Estimated Cost per Unit: ₹{details['current_price']:,.2f}
+- Estimated Cost per Unit: {currency}{details['current_price']:,.2f}
 
 PORTFOLIO STATUS:
 - Remaining Cash Pool: ₹{details['remaining_cash']:,}
 - Days Since Last Deployment: {details.get('days_since_deployment', 0)}
 
 ACTION REQUIRED:
-1. Open your broker app (Zerodha/etc.)
-2. Place BUY order for NIFTYBEES
+1. Open your broker app
+2. Place BUY order for {ticker_symbol}
 3. Quantity: {details['units_to_buy']} units
 4. Order Type: Market or Limit (your choice)
 
 {'='*50}
-This is an automated alert from your Nifty 50 monitoring system.
+This is an automated alert from your dual ticker monitoring system.
 """
 
     return subject, body
 
-def send_heartbeat(current_price, thirty_day_high, drop_percent, state):
-    """Send daily status update via Telegram (heartbeat check)"""
-
-    # Calculate trigger prices
-    trigger_5_percent = thirty_day_high * 0.95
-    trigger_10_percent = thirty_day_high * 0.90
-
-    # Calculate distance to triggers
-    distance_to_5 = ((current_price - trigger_5_percent) / trigger_5_percent) * 100
-    distance_to_10 = ((current_price - trigger_10_percent) / trigger_10_percent) * 100
+def send_heartbeat(nifty_stats, sp500_stats, state):
+    """Send daily status update via Telegram (heartbeat check) for both tickers"""
 
     # Calculate 90-day timer
     days_remaining = 90 - state["days_since_deployment"]
 
     # Build heartbeat message
-    msg = "📊 *Nifty Monitor Check*\n"
+    msg = "📊 *Dual Monitor Check*\n"
     msg += f"{datetime.now().strftime('%d-%b-%Y %I:%M %p')} IST\n\n"
 
-    msg += "*CURRENT STATUS:*\n"
-    msg += f"💹 Price: ₹{current_price:,.2f}\n"
-    msg += f"📈 30-Day High: ₹{thirty_day_high:,.2f}\n"
-    msg += f"📉 Drop: {drop_percent:.2f}%\n\n"
+    # Nifty 50 Status
+    if nifty_stats:
+        msg += "*🇮🇳 NIFTY 50 (NIFTYBEES):*\n"
+        msg += f"💹 Price: ₹{nifty_stats['current_price']:,.2f}\n"
+        msg += f"📈 1-Year High: ₹{nifty_stats['one_year_high']:,.2f}\n"
+        msg += f"📉 Drop: {nifty_stats['drop_percent']:.2f}%\n"
+        distance_5 = ((nifty_stats['current_price'] - nifty_stats['trigger_5_percent']) / nifty_stats['trigger_5_percent']) * 100
+        distance_10 = ((nifty_stats['current_price'] - nifty_stats['trigger_10_percent']) / nifty_stats['trigger_10_percent']) * 100
+        msg += f"⚠️ 5% Trigger: ₹{nifty_stats['trigger_5_percent']:,.2f} ({abs(distance_5):.2f}% away)\n"
+        msg += f"🔥 10% Trigger: ₹{nifty_stats['trigger_10_percent']:,.2f} ({abs(distance_10):.2f}% away)\n\n"
+    else:
+        msg += "*🇮🇳 NIFTY 50:* ❌ Data unavailable\n\n"
 
+    # S&P 500 Status
+    if sp500_stats:
+        msg += "*🇺🇸 S&P 500 (VOOG):*\n"
+        msg += f"💹 Price: ${sp500_stats['current_price']:,.2f}\n"
+        msg += f"📈 1-Year High: ${sp500_stats['one_year_high']:,.2f}\n"
+        msg += f"📉 Drop: {sp500_stats['drop_percent']:.2f}%\n"
+        distance_5 = ((sp500_stats['current_price'] - sp500_stats['trigger_5_percent']) / sp500_stats['trigger_5_percent']) * 100
+        distance_10 = ((sp500_stats['current_price'] - sp500_stats['trigger_10_percent']) / sp500_stats['trigger_10_percent']) * 100
+        msg += f"⚠️ 5% Trigger: ${sp500_stats['trigger_5_percent']:,.2f} ({abs(distance_5):.2f}% away)\n"
+        msg += f"🔥 10% Trigger: ${sp500_stats['trigger_10_percent']:,.2f} ({abs(distance_10):.2f}% away)\n\n"
+    else:
+        msg += "*🇺🇸 S&P 500:* ❌ Data unavailable\n\n"
+
+    # Portfolio Status
     msg += "*PORTFOLIO:*\n"
     msg += f"💰 Cash Pool: ₹{state['cash_pool']:,}\n"
     msg += f"📅 Days Since Deploy: {state['days_since_deployment']}\n"
@@ -299,10 +348,6 @@ def send_heartbeat(current_price, thirty_day_high, drop_percent, state):
         msg += f"⏰ 90-Day Timer: {days_remaining} days left\n\n"
     else:
         msg += f"⏰ 90-Day Timer: Not started\n\n"
-
-    msg += "*TRIGGERS:*\n"
-    msg += f"⚠️ 5% Trigger: ₹{trigger_5_percent:,.2f} ({abs(distance_to_5):.2f}% away)\n"
-    msg += f"🔥 10% Trigger: ₹{trigger_10_percent:,.2f} ({abs(distance_to_10):.2f}% away)\n\n"
 
     msg += "✅ Monitoring Active"
 
@@ -321,26 +366,18 @@ def send_heartbeat(current_price, thirty_day_high, drop_percent, state):
 # ============================================================================
 
 def check_deployment_triggers(state):
-    """Main logic to check if deployment should trigger"""
+    """Main logic to check if deployment should trigger for both tickers"""
 
     # Update cash pool with monthly additions
     state = update_cash_pool(state)
 
-    # Fetch data
-    data = get_nifty_data()
-    if data is None:
-        log_activity("ERROR", "Failed to fetch Nifty data")
+    # Fetch stats for both tickers
+    nifty_stats = get_ticker_stats(NIFTY_SYMBOL, "Nifty 50")
+    sp500_stats = get_ticker_stats(SP500_SYMBOL, "S&P 500")
+
+    if nifty_stats is None and sp500_stats is None:
+        log_activity("ERROR", "Failed to fetch data for both tickers")
         return state
-
-    current_price = get_current_price(data)
-    thirty_day_high = calculate_30day_high(data)
-
-    if current_price is None or thirty_day_high is None:
-        log_activity("ERROR", "Invalid price data")
-        return state
-
-    # Calculate drop percentage
-    drop_percent = ((thirty_day_high - current_price) / thirty_day_high) * 100
 
     # Update days counter
     if state["last_deployment_date"]:
@@ -349,40 +386,54 @@ def check_deployment_triggers(state):
     else:
         state["days_since_deployment"] = 0
 
-    # Check triggers
+    # Check which ticker has biggest dip
     triggered = False
     alert_type = None
     deploy_percent = 0
+    ticker_to_deploy = None
+    ticker_stats = None
+
+    # Find the ticker with the biggest qualifying dip
+    max_drop = 0
+    for stats in [nifty_stats, sp500_stats]:
+        if stats and stats['drop_percent'] > max_drop:
+            max_drop = stats['drop_percent']
+            ticker_stats = stats
 
     # 10% dip trigger (prioritize this)
-    if drop_percent >= 10:
+    if max_drop >= 10:
         triggered = True
         alert_type = "10_PERCENT_DIP"
         deploy_percent = 50  # Deploy remaining 50%
+        ticker_to_deploy = ticker_stats
 
     # 5% dip trigger
-    elif drop_percent >= 5:
+    elif max_drop >= 5:
         triggered = True
         alert_type = "5_PERCENT_DIP"
         deploy_percent = 50  # Deploy first 50%
+        ticker_to_deploy = ticker_stats
 
-    # 90-day timeout trigger
+    # 90-day timeout trigger (deploy to whichever has bigger drop)
     elif state["days_since_deployment"] >= 90 and state["cash_pool"] > 0:
         triggered = True
         alert_type = "90_DAY_TIMEOUT"
         deploy_percent = 50
+        ticker_to_deploy = ticker_stats if ticker_stats else nifty_stats or sp500_stats
 
     # Execute deployment
-    if triggered:
+    if triggered and ticker_to_deploy:
         deploy_amount = int(state["cash_pool"] * (deploy_percent / 100))
-        units_to_buy = int(deploy_amount / current_price)
-        actual_deploy = units_to_buy * current_price
+        units_to_buy = int(deploy_amount / ticker_to_deploy['current_price'])
+        actual_deploy = units_to_buy * ticker_to_deploy['current_price']
 
         # Prepare alert details
         details = {
-            "current_price": current_price,
-            "thirty_day_high": thirty_day_high,
-            "drop_percent": drop_percent,
+            "ticker_name": ticker_to_deploy['name'],
+            "ticker_symbol": ticker_to_deploy['symbol'],
+            "current_price": ticker_to_deploy['current_price'],
+            "one_year_high": ticker_to_deploy['one_year_high'],
+            "drop_percent": ticker_to_deploy['drop_percent'],
             "deploy_amount": int(actual_deploy),
             "units_to_buy": units_to_buy,
             "remaining_cash": state["cash_pool"] - actual_deploy,
@@ -391,8 +442,9 @@ def check_deployment_triggers(state):
 
         # Add next trigger info
         if alert_type == "5_PERCENT_DIP":
-            next_trigger_price = thirty_day_high * 0.90
-            details["next_trigger"] = f"-10% at ₹{next_trigger_price:,.2f}"
+            next_trigger_price = ticker_to_deploy['one_year_high'] * 0.90
+            currency = "₹" if "Nifty" in ticker_to_deploy['name'] else "$"
+            details["next_trigger"] = f"-10% at {currency}{next_trigger_price:,.2f}"
 
         # Send alerts
         send_alert_cascade(alert_type, details)
@@ -403,24 +455,35 @@ def check_deployment_triggers(state):
         state["days_since_deployment"] = 0
         state["deployment_history"].append({
             "date": datetime.now().isoformat(),
+            "ticker": ticker_to_deploy['symbol'],
+            "ticker_name": ticker_to_deploy['name'],
             "type": alert_type,
             "amount": int(actual_deploy),
             "units": units_to_buy,
-            "price": float(current_price),
-            "drop_percent": float(drop_percent)
+            "price": float(ticker_to_deploy['current_price']),
+            "drop_percent": float(ticker_to_deploy['drop_percent'])
         })
 
-        log_activity("DEPLOYMENT", f"{alert_type}: ₹{actual_deploy:,} ({units_to_buy} units)")
+        currency = "₹" if "Nifty" in ticker_to_deploy['name'] else "$"
+        log_activity("DEPLOYMENT", f"{ticker_to_deploy['symbol']} {alert_type}: {currency}{actual_deploy:,.0f} ({units_to_buy} units)")
 
     # Update last check
     state["last_check_date"] = datetime.now().isoformat()
-    state["last_30day_high"] = float(thirty_day_high)
+    if nifty_stats:
+        state["last_nifty_high"] = float(nifty_stats['one_year_high'])
+    if sp500_stats:
+        state["last_sp500_high"] = float(sp500_stats['one_year_high'])
 
-    # Log status
-    log_activity("CHECK", f"Price: ₹{current_price:,.2f}, Drop: {drop_percent:.2f}%, Pool: ₹{state['cash_pool']:,}")
+    # Log status for both tickers
+    log_messages = []
+    if nifty_stats:
+        log_messages.append(f"Nifty: ₹{nifty_stats['current_price']:,.2f} ({nifty_stats['drop_percent']:.2f}%)")
+    if sp500_stats:
+        log_messages.append(f"S&P: ${sp500_stats['current_price']:,.2f} ({sp500_stats['drop_percent']:.2f}%)")
+    log_activity("CHECK", f"{', '.join(log_messages)}, Pool: ₹{state['cash_pool']:,}")
 
     # Send heartbeat notification (always, regardless of triggers)
-    send_heartbeat(current_price, thirty_day_high, drop_percent, state)
+    send_heartbeat(nifty_stats, sp500_stats, state)
 
     save_state(state)
     return state
